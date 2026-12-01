@@ -14,8 +14,6 @@ from [Fail2Ban 1.1.1](https://github.com/fail2ban/fail2ban/releases/tag/1.1.1).
 
 ## Benchmark results
 
-### fail2ban-rs v1.1.7 vs. Fail2Ban 1.1.1 (Python)
-
 Medians from three runs per workload for the shipped `fail2ban-rs` v1.1.7
 (`262afa8`, x86-64 musl), interleaved against upstream Fail2Ban 1.1.1
 (`f6097861`, Python) on the two hosts with Python installed (the minimal 1 vCPU
@@ -68,23 +66,6 @@ table, polled every 100 ms; every run passed exact IP audits on both
 invocation round-trip (including Python interpreter startup for upstream); under
 1,000-ban bursts, total wall time is largely bounded by per-IP `nft` subprocess
 execution.
-
-### Batched file reader (v1.1.6 vs. v1.1.7)
-
-Medians from three interleaved runs per build, comparing v1.1.6 (`eefb8a9`)
-with the batched file reader (`e1c792f`) included in v1.1.7.
-
-| Workload | Peak RSS, v1.1.6 | Peak RSS, batched | Time to all bans, v1.1.6 | Time to all bans, batched |
-| --- | ---: | ---: | ---: | ---: |
-| 24,780-line burst, 1,000 new bans | 46.62 MiB | 26.57 MiB (−43%) | 9.09 s | 9.28 s |
-| 10,000 unmatched lines, 20 new bans | 28.11 MiB | 17.31 MiB (−38%) | 0.68 s | 0.45 s |
-| 150,000 unmatched lines, 20 new bans | 202.32 MiB | 17.45 MiB (−91%) | 2.52 s | 3.44 s |
-
-All runs used four jails, the `pyinotify` backend, and the same starting SQLite state
-on Debian 13 (x86-64 musl, 4 vCPUs, 8 GiB RAM). Peak RSS was sampled every 100 ms.
-Timing started with the first log write and ended when all expected bans appeared in
-`nftables`, polled every 200 ms. In all 18 runs, both the jail ban lists and the
-firewall sets matched the expected IPs exactly. [v1.1.7 release notes](https://github.com/jasper-khan/fail2ban-rs/releases/tag/v1.1.7)
 
 ## Build and test
 

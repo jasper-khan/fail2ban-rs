@@ -8,8 +8,6 @@
 
 ## 压测结果
 
-### fail2ban-rs v1.1.7 对比原版 Fail2Ban 1.1.1（Python）
-
 以下为各场景 3 轮测试的中位数，评估已发布的 `fail2ban-rs` v1.1.7（`262afa8`，x86-64 musl 静态版），并在装有 Python 的两台环境上与上游 Fail2Ban 1.1.1（`f6097861`，Python）做交替对比（1c1g 主机未安装 Python，仅独立运行 `fail2ban-rs`）。所有环境均使用完全一致的 4 个内置 jail（`sshd`、`nginx-http-auth`、`postfix`、`dovecot`）、`pyinotify` 后端、原版 `nftables` action、SQLite 持久化及 `usedns = no`。
 
 **Debian 12 极简小内存云服务器（1 vCPU Xeon 8260 @ 2.40 GHz，1 GiB 内存，0 Swap，Linux 6.1，未安装 Python）**
@@ -49,18 +47,6 @@
 | 15 万行未命中噪声 + 20 个新封禁（`nftables`） | 2.39 s · 21.38 MiB | 0.85 s（2.8×）· 21.04 MiB |
 
 峰值内存取内核 `VmHWM`（统计 `fail2ban-server` 或 `fail2ban-regex` 进程）。守护进程耗时自写入首条日志（或触发重启）起算，至所有预期 IP 出现在独立隔离的 `nftables` 表为止（每 100 ms 轮询）；所有轮次均通过 `fail2ban-client` 与 `nftables` 集合的 100% 精确 IP 核对。`fail2ban-client ping` 计入完整 CLI 启动与往返耗时（原版包含 Python 解释器冷启动开销）；1,000 条突发封禁的总墙钟耗时主要受逐 IP 调用 `nft` 子进程的开销限制。
-
-### 有界分批文件读取优化（v1.1.6 vs. v1.1.7）
-
-以下为每组 3 轮交替测试中位数，对比 v1.1.6（`eefb8a9`）与 v1.1.7 引入的有界分批文件读取器（`e1c792f`）：
-
-| 测试场景 | 峰值 RSS（v1.1.6） | 峰值 RSS（分批读取） | 全部封禁耗时（v1.1.6） | 全部封禁耗时（分批读取） |
-| --- | ---: | ---: | ---: | ---: |
-| 24,780 行突发，1,000 个新封禁 | 46.62 MiB | 26.57 MiB（−43%） | 9.09 s | 9.28 s |
-| 10,000 行未命中噪声，20 个新封禁 | 28.11 MiB | 17.31 MiB（−38%） | 0.68 s | 0.45 s |
-| 150,000 行未命中噪声，20 个新封禁 | 202.32 MiB | 17.45 MiB（−91%） | 2.52 s | 3.44 s |
-
-以上 18 轮测试均运行在 Debian 13（x86-64 musl，4 vCPU，8 GiB 内存），启用 4 个 jail、`pyinotify` 后端与相同初始 SQLite 状态；每 100 ms 采样一次峰值 RSS，每 200 ms 轮询 `nftables` 集合，全部轮次 jail 封禁列表与防火墙集合均与预期 IP 严格一致。详见 [v1.1.7 发布说明](https://github.com/jasper-khan/fail2ban-rs/releases/tag/v1.1.7)。
 
 ## 构建与测试
 
