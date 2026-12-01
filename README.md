@@ -10,7 +10,19 @@
 
 ### fail2ban-rs v1.1.7 对比原版 Fail2Ban 1.1.1（Python）
 
-以下为各场景 3 轮交替测试的中位数，对比已发布的 `fail2ban-rs` v1.1.7（`262afa8`，x86-64 musl 静态版）与上游 Fail2Ban 1.1.1（`f6097861`，Python）。双方使用完全一致的 4 个内置 jail（`sshd`、`nginx-http-auth`、`postfix`、`dovecot`）、`pyinotify` 后端、原版 `nftables` action、SQLite 持久化及 `usedns = no`。
+以下为各场景 3 轮测试的中位数，评估已发布的 `fail2ban-rs` v1.1.7（`262afa8`，x86-64 musl 静态版），并在装有 Python 的两台环境上与上游 Fail2Ban 1.1.1（`f6097861`，Python）做交替对比（1c1g 主机未安装 Python，仅独立运行 `fail2ban-rs`）。所有环境均使用完全一致的 4 个内置 jail（`sshd`、`nginx-http-auth`、`postfix`、`dovecot`）、`pyinotify` 后端、原版 `nftables` action、SQLite 持久化及 `usedns = no`。
+
+**Debian 12 极简小内存云服务器（1 vCPU Xeon 8260 @ 2.40 GHz，1 GiB 内存，0 Swap，Linux 6.1，未安装 Python）**
+
+| 测试场景 | fail2ban-rs v1.1.7 |
+| --- | ---: |
+| 冷启动（4 个 jail） | 0.14 s |
+| 空载常驻内存 RSS（4 个 jail，稳态） | 11.25 MiB |
+| `fail2ban-regex` 10 万行 `sshd`（1 万行命中） | 2.51 s（39.8k 行/s）· 26.36 MiB |
+| 2.5 万行突发日志，1,000 个新封禁（`nftables`） | 9.22 s · 21.89 MiB |
+| 突发封禁期间 `fail2ban-client ping`（中位 / 最大） | 6.24 ms / 49.22 ms |
+| 重启并从 SQLite 恢复 1,000 条封禁（`nftables`） | 5.83 s · 17.89 MiB |
+| 15 万行未命中噪声 + 20 个新封禁（`nftables`） | 2.52 s · 16.55 MiB |
 
 **Debian 12 云服务器（2 vCPU @ 2.0 GHz，1 GiB 内存，Linux 6.1，Python 3.11.2）**
 
