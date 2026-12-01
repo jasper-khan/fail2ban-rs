@@ -12,16 +12,14 @@ from [Fail2Ban 1.1.1](https://github.com/fail2ban/fail2ban/releases/tag/1.1.1).
 
 ## Benchmark results
 
-The batched file reader reduced the daemon's peak resident memory by **43%** during a
-1,000-ban burst and **91%** with a backlog of 150,000 unmatched lines. The benchmark
-compared fail2ban-rs v1.1.6 (`eefb8a9`) with the batched reader (`e1c792f`)
-included in v1.1.7. Each value is the median of three interleaved runs per build.
+Medians from three interleaved runs per build, comparing v1.1.6 (`eefb8a9`)
+with the batched file reader (`e1c792f`) included in v1.1.7.
 
 | Workload | Peak RSS, v1.1.6 | Peak RSS, batched | Time to all bans, v1.1.6 | Time to all bans, batched |
 | --- | ---: | ---: | ---: | ---: |
-| 24,780-line burst, 1,000 new bans | 46.62 MiB | 26.57 MiB | 9.09 s | 9.28 s |
-| 10,000 unmatched lines, 20 new bans | 28.11 MiB | 17.31 MiB | 0.68 s | 0.45 s |
-| 150,000 unmatched lines, 20 new bans | 202.32 MiB | 17.45 MiB | 2.52 s | 3.44 s |
+| 24,780-line burst, 1,000 new bans | 46.62 MiB | 26.57 MiB (−43%) | 9.09 s | 9.28 s |
+| 10,000 unmatched lines, 20 new bans | 28.11 MiB | 17.31 MiB (−38%) | 0.68 s | 0.45 s |
+| 150,000 unmatched lines, 20 new bans | 202.32 MiB | 17.45 MiB (−91%) | 2.52 s | 3.44 s |
 
 All runs used four jails, the `pyinotify` backend, and the same starting SQLite state
 on Debian 13 (x86-64 musl, 4 vCPUs, 8 GiB RAM). Peak RSS was sampled every 100 ms.
