@@ -14,25 +14,23 @@ from [Fail2Ban 1.1.1](https://github.com/fail2ban/fail2ban/releases/tag/1.1.1).
 
 ## Benchmark results
 
-Medians from three runs per workload for the shipped `fail2ban-rs` v1.1.7
-(`262afa8`, x86-64 musl), interleaved against upstream Fail2Ban 1.1.1
-(`f6097861`, Python) on the two hosts with Python installed (the minimal 1 vCPU
-host has no Python runtime and runs `fail2ban-rs` standalone). All environments
-use identical stock four-jail configurations (`sshd`, `nginx-http-auth`,
-`postfix`, `dovecot`) with `pyinotify`, stock `nftables`, SQLite, and
-`usedns = no`.
+Medians from three interleaved runs per workload across three host tiers,
+comparing the shipped `fail2ban-rs` v1.1.7 (`262afa8`, x86-64 musl) against
+upstream Fail2Ban 1.1.1 (`f6097861`, Python). All environments use identical
+stock four-jail configurations (`sshd`, `nginx-http-auth`, `postfix`, `dovecot`)
+with `pyinotify`, stock `nftables`, SQLite, and `usedns = no`.
 
-**Debian 12 minimal cloud VPS (1 vCPU Xeon 8260 @ 2.40 GHz, 1 GiB RAM, 0 swap, Linux 6.1, no Python installed)**
+**Debian 12 cloud VPS (1 vCPU Xeon 8260 @ 2.40 GHz, 1 GiB RAM, 0 swap, Linux 6.1, Python 3.11.2)**
 
-| Workload | fail2ban-rs v1.1.7 |
-| --- | ---: |
-| Cold start (4 jails) | 0.14 s |
-| Idle RSS (4 jails, steady) | 11.25 MiB |
-| `fail2ban-regex`, 100k `sshd` lines (10k matched) | 2.51 s (39.8k/s) · 26.36 MiB |
-| 25k-line burst, 1,000 new bans (`nftables`) | 9.22 s · 21.89 MiB |
-| `fail2ban-client ping` during burst (med / max) | 6.24 ms / 49.22 ms |
-| Restart & restore 1,000 SQLite bans (`nftables`) | 5.83 s · 17.89 MiB |
-| 150k unmatched lines, 20 new bans (`nftables`) | 2.52 s · 16.55 MiB |
+| Workload | Fail2Ban 1.1.1 (Python) | fail2ban-rs v1.1.7 |
+| --- | ---: | ---: |
+| Cold start (4 jails) | 0.74 s | 0.15 s |
+| Idle RSS (4 jails, steady) | 23.84 MiB | 11.25 MiB (−53%) |
+| `fail2ban-regex`, 100k `sshd` lines (10k matched) | 5.94 s (16.9k/s) · 39.14 MiB | 2.58 s (38.8k/s, 2.3×) · 26.36 MiB |
+| 25k-line burst, 1,000 new bans (`nftables`) | 21.09 s · 30.53 MiB | 8.84 s (2.4×) · 21.89 MiB (−28%) |
+| `fail2ban-client ping` during burst (med / max) | 370.61 ms / 1,037.25 ms | 5.97 ms / 28.77 ms |
+| Restart & restore 1,000 SQLite bans (`nftables`) | 14.49 s · 28.97 MiB | 6.45 s (2.2×) · 17.89 MiB (−38%) |
+| 150k unmatched lines, 20 new bans (`nftables`) | 6.54 s · 25.88 MiB | 2.48 s (2.6×) · 16.54 MiB (−36%) |
 
 **Debian 12 cloud VPS (2 vCPUs @ 2.0 GHz, 1 GiB RAM, Linux 6.1, Python 3.11.2)**
 
