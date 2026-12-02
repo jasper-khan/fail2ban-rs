@@ -14,7 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
-use crate::ticket::{Ticket, TicketId};
+use crate::ticket::{Ticket, TicketId, extract_match_lines};
 
 /// Default purge age in seconds (24 hours), matching upstream Fail2Ban 1.1.1.
 pub const DEFAULT_PURGE_AGE: i64 = 86_400;
@@ -609,7 +609,6 @@ impl Fail2BanDb {
             ticket.attempts = 0;
             if let Some(bytes) = data_bytes.as_deref() {
                 ticket.apply_db_json(bytes);
-                apply_nested_matches_fallback(&mut ticket, bytes);
             }
             if self.max_matches == 0 {
                 ticket.matches.clear();
@@ -704,19 +703,6 @@ impl Fail2BanDb {
     }
 }
 
-fn apply_nested_matches_fallback(ticket: &mut Ticket, raw: &[u8]) {
-    if !ticket.matches.is_empty() {
-        return;
-    }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(raw)
-    else {
-        return;
-    };
-    if let Some(serde_json::Value::Array(arr)) = map.get("matches") {
-        ticket.matches = extract_match_lines(arr);
-    }
-}
-
 fn parse_ban_data_summary(raw: Option<&[u8]>) -> (u64, Vec<String>) {
     let Some(bytes) = raw else {
         return (1, Vec::new());
@@ -735,22 +721,6 @@ fn parse_ban_data_summary(raw: Option<&[u8]>) -> (u64, Vec<String>) {
         .map(|arr| extract_match_lines(arr))
         .unwrap_or_default();
     (failures, matches)
-}
-
-fn extract_match_lines(arr: &[serde_json::Value]) -> Vec<String> {
-    arr.iter()
-        .filter_map(|item| match item {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Array(parts) => {
-                let mut joined = String::new();
-                for part in parts {
-                    joined.push_str(part.as_str()?);
-                }
-                Some(joined)
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -1128,7 +1098,7 @@ mod tests {
                 "CREATE TABLE logs(jail TEXT NOT NULL, path TEXT, firstlinemd5 TEXT, lastfilepos INTEGER DEFAULT 0);",
                 "INSERT INTO logs(jail, path, firstlinemd5, lastfilepos) VALUES('sshd', '/var/log/auth.log', 'h1', 42);",
                 "CREATE TABLE bans(jail TEXT NOT NULL, ip TEXT, timeofban INTEGER NOT NULL, data JSON);",
-                "INSERT INTO bans(jail, ip, timeofban, data) VALUES('sshd', '198.51.100.7', 1700000000, '{\"matches\":[\"bad\"]}');",
+                "INSERT INTO bans(jail, ip, timeofban, data) VALUES('sshd', '198.51.100.7', 1700000000, '{\"matches\":[\"bad\",[\"multi\",\"part\"]]}');",
             ))
             .unwrap();
         }
@@ -1144,7 +1114,7 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].fid, id("198.51.100.7"));
         assert_eq!(restored[0].ban_time, Some(600));
-        assert_eq!(restored[0].matches, vec!["bad"]);
+        assert_eq!(restored[0].matches, vec!["bad", "multipart"]);
 
         // 3. v3 database upgrade -> v4 (preserves bantime & bancount, backfills bips).
         let v3_path = dir.path().join("v3.sqlite3");

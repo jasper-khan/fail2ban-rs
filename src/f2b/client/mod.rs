@@ -152,7 +152,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction> {
                 "timeout" => {
                     let v = take_long_val(name, inline_val, args, &mut idx)?;
                     let secs = str2seconds(&v)?;
-                    if !secs.is_finite() || secs < 0.0 {
+                    if Duration::try_from_secs_f64(secs).is_err() {
                         return Err(Error::invalid_command(format!(
                             "invalid --timeout value: {v:?}"
                         )));
@@ -431,24 +431,18 @@ impl Fail2banClient {
             "restart" => self.cmd_restart(args),
             "reload" => self.cmd_reload(args),
             "ping" if args.len() > 1 => match args[1].trim().parse::<f64>() {
-                Ok(secs)
-                    if secs.is_finite() && (secs >= 0.0 || (secs + 1.0).abs() < f64::EPSILON) =>
-                {
-                    let tout = if (secs + 1.0).abs() < f64::EPSILON {
-                        None
-                    } else {
-                        Some(Duration::from_secs_f64(secs))
-                    };
-                    self.send_single(args, true, tout)
-                }
-                Ok(_) => {
-                    log_msg(
-                        LogLevel::Error,
-                        "fail2ban",
-                        &format!("Invalid ping timeout: {:?}", args[1]),
-                    );
-                    false
-                }
+                Ok(secs) if (secs + 1.0).abs() < f64::EPSILON => self.send_single(args, true, None),
+                Ok(secs) => match Duration::try_from_secs_f64(secs) {
+                    Ok(timeout) => self.send_single(args, true, Some(timeout)),
+                    Err(_) => {
+                        log_msg(
+                            LogLevel::Error,
+                            "fail2ban",
+                            &format!("Invalid ping timeout: {:?}", args[1]),
+                        );
+                        false
+                    }
+                },
                 Err(e) => {
                     log_msg(
                         LogLevel::Error,
@@ -667,7 +661,8 @@ impl Fail2banClient {
 
     fn wait_on_server(&mut self, alive: bool, mut child: Option<&mut Child>) -> Result<()> {
         let sock = self.socket_path();
-        let max_wait = Duration::from_secs_f64(self.opts.timeout.max(0.0));
+        let max_wait = Duration::try_from_secs_f64(self.opts.timeout.max(0.0))
+            .map_err(|_| Error::invalid_command("server timeout out of range"))?;
         let started = Instant::now();
         let mut sleep_secs = 0.0125_f64 / 2.0;
 
@@ -836,7 +831,9 @@ impl Fail2banClient {
     }
 
     fn effective_timeout(&self, override_tout: Option<Duration>) -> Duration {
-        override_tout.unwrap_or_else(|| Duration::from_secs_f64(self.opts.timeout.max(0.001)))
+        override_tout.unwrap_or_else(|| {
+            Duration::try_from_secs_f64(self.opts.timeout.max(0.001)).unwrap_or(DEFAULT_TIMEOUT)
+        })
     }
 
     fn ensure_runtime(&mut self) -> Result<&tokio::runtime::Runtime> {
@@ -1661,6 +1658,7 @@ mod tests {
     fn parse_rejects_unknown_options_before_command() {
         assert!(parse_cli(&argv(&["--unknown", "status"])).is_err());
         assert!(parse_cli(&argv(&["-z", "status"])).is_err());
+        assert!(parse_cli(&argv(&["--timeout", "1e30", "ping"])).is_err());
         assert!(parse_cli(&argv(&["-c"])).is_err());
     }
 

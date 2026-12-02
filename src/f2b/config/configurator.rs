@@ -1389,7 +1389,12 @@ pub fn split_with_options(input: &str) -> Vec<String> {
     out
 }
 
-/// Minimal POSIX `shlex.split` for `journalmatch` tokens.
+/// Split command arguments and journal matches using POSIX-style quoting.
+///
+/// ```
+/// use fail2ban_rs::config::shlex_split;
+/// assert_eq!(shlex_split(r#"FIELD="a\b" "" "a\"b\\c""#), [r"FIELD=a\b", "", r#"a"b\c"#]);
+/// ```
 pub fn shlex_split(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -1399,25 +1404,15 @@ pub fn shlex_split(input: &str) -> Vec<String> {
 
     while let Some(ch) = chars.next() {
         match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => {
+                cur.push(
+                    chars
+                        .next_if(|next| matches!(next, '"' | '\\'))
+                        .unwrap_or(ch),
+                );
             }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some(_) => unreachable!(),
+            Some(_) => cur.push(ch),
             None => match ch {
                 c if c.is_whitespace() => {
                     if in_token {

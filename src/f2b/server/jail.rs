@@ -873,6 +873,22 @@ impl JailState {
 
     /// Return status formatted for `Transmitter::status` (`"basic"`, `"short"`, `"capi"`, `"cymru"`, `"stats"`).
     pub fn status(&self, flavor: &str) -> PickleValue {
+        let banned = if matches!(flavor, "stats" | "short") {
+            Vec::new()
+        } else {
+            self.ban_manager.get_ban_list(false)
+        };
+        let mut status = self.format_status(flavor, &banned);
+        if flavor == "cymru" {
+            attach_cymru_to_status(
+                &mut status,
+                crate::filter::ipdns::lookup_cymru_info(&banned),
+            );
+        }
+        status
+    }
+
+    fn format_status(&self, flavor: &str, banned: &[TicketId]) -> PickleValue {
         let fm_cur = self.fail_manager.size() as i64;
         let fm_tot = self.fail_manager.total_failures() as i64;
         let bm_cur = self.ban_manager.size() as i64;
@@ -935,34 +951,11 @@ impl JailState {
             ]),
         ];
         if flavor != "short" {
-            let banned: Vec<String> = self
-                .ban_manager
-                .get_ban_list(false)
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect();
             action_items.push(PickleValue::Tuple(vec![
                 PickleValue::Str("Banned IP list".to_owned()),
-                PickleValue::str_list(banned),
+                PickleValue::str_list(banned.iter().map(ToString::to_string)),
             ]));
         }
-        if flavor == "cymru" {
-            let banned_ids = self.ban_manager.get_ban_list(false);
-            let cymru = crate::filter::ipdns::lookup_cymru_info(&banned_ids);
-            action_items.push(PickleValue::Tuple(vec![
-                PickleValue::Str("Banned ASN list".to_owned()),
-                PickleValue::str_list(cymru.asns),
-            ]));
-            action_items.push(PickleValue::Tuple(vec![
-                PickleValue::Str("Banned Country list".to_owned()),
-                PickleValue::str_list(cymru.countries),
-            ]));
-            action_items.push(PickleValue::Tuple(vec![
-                PickleValue::Str("Banned RIR list".to_owned()),
-                PickleValue::str_list(cymru.rirs),
-            ]));
-        }
-
         PickleValue::List(vec![
             PickleValue::Tuple(vec![
                 PickleValue::Str("Filter".to_owned()),
@@ -977,7 +970,8 @@ impl JailState {
 
     /// Snapshot basic status + banned IDs under lock so Cymru DNS lookups run without holding locks.
     pub fn status_snapshot_for_cymru(&self) -> (PickleValue, Vec<TicketId>) {
-        (self.status("basic"), self.ban_manager.get_ban_list(false))
+        let banned = self.ban_manager.get_ban_list(false);
+        (self.format_status("basic", &banned), banned)
     }
 
     fn build_action_context(&self, ticket: &Ticket, include_current: bool) -> ActionContext {
@@ -2402,9 +2396,7 @@ impl Jail {
             st.flush_file_checkpoints_to_db();
             st.flush_journal_pos_to_db(current_unix_seconds());
             st.retry_ban_writes();
-            let should_flush = st.alive
-                || !st.ban_manager.get_ban_list(false).is_empty()
-                || !acts.entries.is_empty();
+            let should_flush = st.alive || st.ban_manager.size() != 0 || !acts.entries.is_empty();
             (st.name.clone(), should_flush)
         };
         if should_flush && let Err(err) = self.flush_bans_locked(&mut acts, &jail_name, true).await

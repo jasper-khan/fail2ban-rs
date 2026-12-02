@@ -133,15 +133,17 @@ impl DateTemplate {
             });
         }
 
-        if let Some((line_begin, long_frm)) = match_standalone_epoch(trimmed) {
-            return Self::new_epoch(pattern, line_begin, long_frm, lazy);
+        let unanchored = trimmed
+            .strip_prefix("{^LN-BEG}")
+            .or_else(|| trimmed.strip_prefix('^'));
+        let name = unanchored.unwrap_or(trimmed);
+        let name = name.strip_suffix('$').unwrap_or(name);
+        match name.to_ascii_uppercase().as_str() {
+            "EPOCH" | "{EPOCH}" => Self::new_epoch(pattern, unanchored.is_some(), false, lazy),
+            "LEPOCH" | "{LEPOCH}" => Self::new_epoch(pattern, unanchored.is_some(), true, lazy),
+            "TAI64N" | "{TAI64N}" => Self::new_tai64n(pattern, unanchored.is_some(), lazy),
+            _ => Self::new_pattern(pattern, lazy),
         }
-
-        if let Some(line_begin) = match_standalone_tai64n(trimmed) {
-            return Self::new_tai64n(pattern, line_begin, lazy);
-        }
-
-        Self::new_pattern(pattern, lazy)
     }
 
     fn new_epoch(orig_pattern: &str, line_begin: bool, long_frm: bool, lazy: bool) -> Result<Self> {
@@ -406,46 +408,6 @@ pub fn unbound_pattern(pattern: &str) -> String {
     s
 }
 
-fn match_standalone_epoch(trimmed: &str) -> Option<(bool, bool)> {
-    let mut rest = trimmed;
-    let mut line_begin = false;
-    if let Some(after) = rest.strip_prefix("{^LN-BEG}") {
-        line_begin = true;
-        rest = after;
-    } else if let Some(after) = rest.strip_prefix('^') {
-        line_begin = true;
-        rest = after;
-    }
-    if let Some(before) = rest.strip_suffix('$') {
-        rest = before;
-    }
-    match rest.to_ascii_uppercase().as_str() {
-        "EPOCH" | "{EPOCH}" => Some((line_begin, false)),
-        "LEPOCH" | "{LEPOCH}" => Some((line_begin, true)),
-        _ => None,
-    }
-}
-
-fn match_standalone_tai64n(trimmed: &str) -> Option<bool> {
-    let mut rest = trimmed;
-    let mut line_begin = false;
-    if let Some(after) = rest.strip_prefix("{^LN-BEG}") {
-        line_begin = true;
-        rest = after;
-    } else if let Some(after) = rest.strip_prefix('^') {
-        line_begin = true;
-        rest = after;
-    }
-    if let Some(before) = rest.strip_suffix('$') {
-        rest = before;
-    }
-    if rest.eq_ignore_ascii_case("TAI64N") || rest.eq_ignore_ascii_case("{TAI64N}") {
-        Some(line_begin)
-    } else {
-        None
-    }
-}
-
 fn replace_embedded_epoch(pattern: &str) -> (String, Option<bool>) {
     let mut out = String::with_capacity(pattern.len());
     let bytes = pattern.as_bytes();
@@ -456,13 +418,19 @@ fn replace_embedded_epoch(pattern: &str) -> (String, Option<bool>) {
         let escaped = i > 0 && bytes[i - 1] == b'\\';
         if !escaped && bytes[i] == b'{' {
             let tail = &pattern[i..];
-            if tail.len() >= 7 && tail[..7].eq_ignore_ascii_case("{EPOCH}") {
+            if tail
+                .get(..7)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("{EPOCH}"))
+            {
                 out.push_str(&format!("(?P<_f2b_epoch>{EPOCH_RE})"));
                 found.get_or_insert(false);
                 i += 7;
                 continue;
             }
-            if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case("{LEPOCH}") {
+            if tail
+                .get(..8)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("{LEPOCH}"))
+            {
                 out.push_str(&format!("(?P<_f2b_epoch>{LONG_EPOCH_RE})"));
                 found = Some(true);
                 i += 8;
@@ -750,10 +718,10 @@ mod tests {
 
     #[test]
     fn embedded_epoch_and_tai64n_and_none() {
-        let emb = DateTemplate::from_pattern(r"^ts={EPOCH} msg").unwrap();
-        let line = "ts=1700000000 msg=ok";
+        let emb = DateTemplate::from_pattern(r"^t{1,2}时间={ePoCh} msg").unwrap();
+        let line = "tt时间=1700000000 msg=ok";
         let (ts, s, e) = emb.get_date(line, None, 0, line.len()).unwrap().unwrap();
-        assert_eq!(&line[s..e], "ts=1700000000 msg");
+        assert_eq!(&line[s..e], "tt时间=1700000000 msg");
         assert!((ts - 1_700_000_000.0).abs() < 1e-6);
 
         let tai = DateTemplate::from_pattern("TAI64N").unwrap();

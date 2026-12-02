@@ -151,7 +151,7 @@ fn detect_system_ipv6() -> bool {
 #[derive(Debug, Clone)]
 struct CacheEntry<V> {
     val: V,
-    expires_at: Instant,
+    inserted_at: Instant,
     generation: u64,
 }
 
@@ -173,7 +173,7 @@ impl<V: Clone> TtlCache<V> {
         };
         Self {
             max_count,
-            max_time: Duration::from_secs_f64(secs),
+            max_time: Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX),
             entries: HashMap::new(),
             order: VecDeque::new(),
             next_gen: 0,
@@ -183,7 +183,7 @@ impl<V: Clone> TtlCache<V> {
     fn get(&mut self, key: &str) -> Option<V> {
         let now = Instant::now();
         if let Some(entry) = self.entries.get(key) {
-            if entry.expires_at > now {
+            if now.duration_since(entry.inserted_at) < self.max_time {
                 return Some(entry.val.clone());
             }
             self.entries.remove(key);
@@ -202,13 +202,8 @@ impl<V: Clone> TtlCache<V> {
                     .entries
                     .get(&oldest_key)
                     .is_some_and(|e| e.generation == oldest_gen);
-                if !is_current {
-                    continue;
-                }
-                if let Some(ev) = self.entries.remove(&oldest_key)
-                    && ev.expires_at > now
-                    && self.entries.len() < self.max_count
-                {
+                if is_current {
+                    self.entries.remove(&oldest_key);
                     break;
                 }
             }
@@ -219,19 +214,17 @@ impl<V: Clone> TtlCache<V> {
             key.clone(),
             CacheEntry {
                 val,
-                expires_at: now + self.max_time,
+                inserted_at: now,
                 generation,
             },
         );
         self.order.push_back((key, generation));
         let compact_threshold = self.max_count.saturating_mul(2).max(16);
         if self.order.len() > compact_threshold {
-            self.entries.retain(|_, e| e.expires_at > now);
-            self.order.retain(|(k, g)| {
-                self.entries
-                    .get(k)
-                    .is_some_and(|e| e.generation == *g && e.expires_at > now)
-            });
+            self.entries
+                .retain(|_, e| now.duration_since(e.inserted_at) < self.max_time);
+            self.order
+                .retain(|(k, g)| self.entries.get(k).is_some_and(|e| e.generation == *g));
         }
     }
 
@@ -507,7 +500,7 @@ fn net_interface_ips() -> Vec<IpAddr> {
 }
 
 #[allow(unsafe_code)]
-fn system_hostnames() -> (String, String) {
+pub(crate) fn system_hostnames() -> (String, String) {
     let mut buf = [0u8; 256];
     let mut short = String::new();
     // SAFETY: `buf` is a writable byte buffer of `buf.len()` bytes for `gethostname`.
@@ -1571,6 +1564,17 @@ mod tests {
         assert_eq!(cache.get("hot"), Some(50));
         assert_eq!(cache.get("cold"), None);
         assert_eq!(cache.get("new"), Some(200));
+    }
+
+    #[test]
+    fn expired_oldest_entry_frees_capacity_without_evicting_a_live_entry() {
+        let mut cache = TtlCache::new(2, 60.0);
+        cache.set("old".to_owned(), 1);
+        cache.entries.get_mut("old").unwrap().inserted_at -= Duration::from_secs(61);
+        cache.set("live".to_owned(), 2);
+        cache.set("new".to_owned(), 3);
+        assert_eq!(cache.get("live"), Some(2));
+        assert_eq!(cache.get("new"), Some(3));
     }
 
     #[test]

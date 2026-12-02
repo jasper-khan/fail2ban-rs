@@ -22,12 +22,18 @@ mkdir -p "$output"
 reference=f60978618a101427b06924fc932b44350fec2b63
 reference_archive="$output/fail2ban-1.1.1-source.tar.gz"
 reference_sha=0a089e14d452e90a62f9f9fd1b7414d8bfb38f2997a11fee971cfd6d491fa48c
-if [[ ! -f "$reference_archive" ]]; then
+verify_reference() {
+    printf '%s  %s\n' "$reference_sha" "$1" | "${checksum[@]}" -c -
+}
+if [[ ! -f "$reference_archive" ]] || ! verify_reference "$reference_archive"; then
+    download=$(mktemp "$reference_archive.XXXXXXXX")
+    trap 'rm -f -- "$download"' EXIT
     curl --fail --silent --show-error --location \
         "https://codeload.github.com/fail2ban/fail2ban/tar.gz/$reference" \
-        --output "$reference_archive"
+        --output "$download"
+    verify_reference "$download"
+    mv -f -- "$download" "$reference_archive"
 fi
-printf '%s  %s\n' "$reference_sha" "$reference_archive" | "${checksum[@]}" -c -
 path="fail2ban-$reference"
 
 for target in "${targets[@]}"; do

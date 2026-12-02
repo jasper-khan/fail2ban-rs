@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::logging::{LogLevel, log_msg};
 
 use super::super::LogEncoding;
-use super::{JournalConfig, LogEvent, expand_journal_files};
+use super::{JournalConfig, LogEvent, expand_journal_files, send_events};
 
 /// `SD_JOURNAL_LOCAL_ONLY` bit flag in `libsystemd/sd-journal.h`.
 pub const SD_JOURNAL_LOCAL_ONLY: u32 = 1;
@@ -620,23 +620,12 @@ impl FilterSystemd {
                                         checkpoint: None,
                                         journal_cursor: cursor.clone(),
                                     };
-                                    tokio::select! {
-                                        biased;
-                                        res = shutdown.changed() => {
-                                            if res.is_err() || *shutdown.borrow() {
-                                                stop_requested = true;
-                                                break;
-                                            }
-                                        }
-                                        send_res = tx.send(ev) => {
-                                            if send_res.is_err() {
-                                                stop_requested = true;
-                                                break;
-                                            }
-                                            if let Some(c) = cursor {
-                                                next_cursor = Some(c);
-                                            }
-                                        }
+                                    if !send_events(&tx, &mut shutdown, [ev]).await {
+                                        stop_requested = true;
+                                        break;
+                                    }
+                                    if let Some(c) = cursor {
+                                        next_cursor = Some(c);
                                     }
                                 }
                                 if eof { break; }

@@ -11,7 +11,7 @@ use crate::VERSION;
 use crate::action::{ActionKind, Family, build_shell_command, escape_tag, tags};
 use crate::client::beautifier::py_repr;
 use crate::db::{DEFAULT_MAX_MATCHES, DEFAULT_PURGE_AGE, Fail2BanDb};
-use crate::duration::{parse_bool, str2seconds_i64};
+use crate::duration::{parse_bool, str2seconds_i64, whole_seconds};
 use crate::error::{Error, Result};
 use crate::f2b_log;
 use crate::filter::ipdns::{
@@ -1070,7 +1070,7 @@ async fn execute_jail_set(
                 key
             }
             "bantime" => {
-                let time = str2seconds_i64(&scalar(args, 0)?)?;
+                let time = whole_seconds(&scalar(args, 0)?, f64::trunc)?;
                 state.ban_manager.set_ban_time(time);
                 key
             }
@@ -1397,7 +1397,9 @@ async fn call_action_method(
                 .get("timeout")
                 .and_then(serde_json::Value::as_f64)
                 .filter(|s| s.is_finite() && *s >= 0.0)
-                .map(Duration::from_secs_f64);
+                .map(Duration::try_from_secs_f64)
+                .transpose()
+                .map_err(|_| Error::Value("action timeout out of range".to_owned()))?;
             Ok(Bool(action.execute_raw_cmd(&real_cmd, tout).await?))
         }
         "ban" | "unban" | "reban" | "prolong" => {
@@ -1678,7 +1680,7 @@ pub fn validate_config_stream(commands: &[Value]) -> Result<()> {
                 filter.set_max_lines(nonnegative(rest, 0)?)?;
             }
             "bantime" => {
-                let _ = str2seconds_i64(&scalar(rest, 0)?)?;
+                let _ = whole_seconds(&scalar(rest, 0)?, f64::trunc)?;
             }
             key if key.starts_with("bantime.") => {
                 extras

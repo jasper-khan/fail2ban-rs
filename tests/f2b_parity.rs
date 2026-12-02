@@ -347,6 +347,8 @@ fn upstream_and_rust_servers_can_take_over_each_others_sqlite_state() {
         assert!(Instant::now() < deadline, "Python did not consume auth.log");
         std::thread::sleep(Duration::from_millis(50));
     }
+    let fractional_bantime = ["set", "fixture", "bantime", "-0.9"];
+    assert_eq!(invoke(rust_client(), conf, &fractional_bantime), "0");
     stop(rust_client(), conf, original);
 
     let replacement = launch(Command::new(env!("CARGO_BIN_EXE_fail2ban-server")), conf);
@@ -388,6 +390,7 @@ fn upstream_and_rust_servers_can_take_over_each_others_sqlite_state() {
     invoke(python_client(), conf, &["reload"]);
     let banned = invoke(python_client(), conf, &["get", "fixture", "banip"]);
     assert!(banned.contains("192.0.2.17") && banned.contains("192.0.2.18"));
+    assert_eq!(invoke(python_client(), conf, &fractional_bantime), "0");
     stop(python_client(), conf, replacement);
 
     let original = launch(python_server(), conf);

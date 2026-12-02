@@ -130,26 +130,24 @@ pub fn expand_journal_files(raw: &str) -> Vec<PathBuf> {
 /// rotation and truncation cleanly via [`FileIdentityState`].
 #[derive(Debug)]
 pub(crate) struct WatchedFile {
-    config: FileLogConfig,
     encoding: LogEncoding,
     active_encoding: LogEncoding,
     identity: FileIdentityState,
     file: File,
     pending: Vec<u8>,
     in_operation: bool,
-    emitted_since_checkpoint: bool,
-    needs_initial_checkpoint: bool,
+    checkpoint_pending: bool,
 }
 
 impl WatchedFile {
     /// Attempt to open `config.path` using `FileIdentityState::open`.
-    /// `tail_override` overrides `config.tail` (used when a previously absent file is created).
+    /// Files first opened after startup skip cold-start tailing and date seeking.
     pub(crate) fn open(
-        config: FileLogConfig,
+        config: &FileLogConfig,
         encoding: LogEncoding,
-        tail_override: Option<bool>,
+        after_startup: bool,
     ) -> io::Result<Self> {
-        let tail = tail_override.unwrap_or(config.tail);
+        let tail = config.tail && !after_startup;
         let (mut identity, mut file) = FileIdentityState::open(
             &config.path,
             tail,
@@ -159,8 +157,8 @@ impl WatchedFile {
         let active_encoding = resolve_file_utf16_encoding(&mut file, encoding, identity.pos)?;
 
         if !tail
-            && tail_override != Some(false)
-            && let Some(mut seek_cfg) = config.auto_seek.clone()
+            && !after_startup
+            && let Some(seek_cfg) = &config.auto_seek
         {
             let file_size = file.metadata()?.len();
             if file_size > identity.pos {
@@ -169,7 +167,7 @@ impl WatchedFile {
                     active_encoding,
                     identity.pos,
                     file_size,
-                    &mut seek_cfg.date_detector,
+                    &mut seek_cfg.date_detector.clone(),
                     seek_cfg.start_time,
                 )?;
                 identity.set_pos(sought);
@@ -180,15 +178,13 @@ impl WatchedFile {
         let in_operation =
             tail || (config.resume_fingerprint.is_some() && config.auto_seek.is_none());
         Ok(Self {
-            config,
             encoding,
             active_encoding,
             identity,
             file,
             pending: Vec::new(),
             in_operation,
-            emitted_since_checkpoint: false,
-            needs_initial_checkpoint: true,
+            checkpoint_pending: true,
         })
     }
 
@@ -197,21 +193,13 @@ impl WatchedFile {
     ///
     /// Returns `true` when additional buffered or unread data remains to be drained in a later batch.
     pub(crate) fn collect_events_batch(&mut self, out: &mut Vec<LogEvent>) -> bool {
-        let path_str = self.config.path.to_string_lossy().into_owned();
+        let path_str = self.identity.path.to_string_lossy().into_owned();
         let mut lines_in_batch = 0usize;
 
         // Drain complete lines already buffered in `self.pending` from an earlier chunk first
         // so tiny-line bursts stay capped without dropping unread bytes across reopen checks.
         if !self.pending.is_empty() {
-            let (consumed, emitted) = self.emit_complete_lines(&path_str, out, MAX_BATCH_LINES);
-            if consumed > 0 {
-                self.identity.set_pos(self.identity.pos + consumed as u64);
-                self.emitted_since_checkpoint = true;
-                lines_in_batch += emitted;
-            }
-            if self.pending.is_empty() && self.pending.capacity() > READ_CHUNK_SIZE * 2 {
-                self.pending.shrink_to(READ_CHUNK_SIZE);
-            }
+            lines_in_batch = self.emit_complete_lines(&path_str, out, MAX_BATCH_LINES);
             if lines_in_batch >= MAX_BATCH_LINES {
                 return true;
             }
@@ -219,7 +207,7 @@ impl WatchedFile {
 
         // Only drain old fd prior to reopen when path already switched to another inode
         // (e.g. logrotate rename), so tailing lines on the unlinked/renamed fd aren't lost.
-        let same_inode = fs::metadata(&self.config.path)
+        let same_inode = fs::metadata(&self.identity.path)
             .map(|m| m.dev() == self.identity.dev && m.ino() == self.identity.ino)
             .unwrap_or(false);
 
@@ -233,8 +221,7 @@ impl WatchedFile {
                 let had_lines = lines_in_batch > 0;
                 self.flush_pending_on_reset(out);
                 self.active_encoding = self.encoding;
-                self.emitted_since_checkpoint = false;
-                self.needs_initial_checkpoint = false;
+                self.checkpoint_pending = false;
                 out.push(self.checkpoint_event());
                 if had_lines {
                     // Deliver old-file lines and reset checkpoint first; drain new file next batch.
@@ -250,7 +237,7 @@ impl WatchedFile {
                 log_msg(
                     LogLevel::Warning,
                     "fail2ban.filter",
-                    &format!("Unable to check {:?}: {err}", self.config.path),
+                    &format!("Unable to check {:?}: {err}", self.identity.path),
                 );
                 false
             }
@@ -284,7 +271,7 @@ impl WatchedFile {
             log_msg(
                 LogLevel::Warning,
                 "fail2ban.filter",
-                &format!("Seek failed on {:?}: {err}", self.config.path),
+                &format!("Seek failed on {:?}: {err}", self.identity.path),
             );
             return false;
         }
@@ -299,11 +286,10 @@ impl WatchedFile {
             match self.file.read(&mut buf) {
                 Ok(0) => {
                     self.in_operation = true;
-                    if self.emitted_since_checkpoint || self.needs_initial_checkpoint {
+                    if self.checkpoint_pending {
                         self.ensure_fingerprint();
                         out.push(self.checkpoint_event());
-                        self.emitted_since_checkpoint = false;
-                        self.needs_initial_checkpoint = false;
+                        self.checkpoint_pending = false;
                     }
                     return false;
                 }
@@ -322,13 +308,7 @@ impl WatchedFile {
                         }
                     }
                     let remaining_lines = MAX_BATCH_LINES.saturating_sub(*lines_in_batch);
-                    let (consumed, emitted) =
-                        self.emit_complete_lines(path_str, out, remaining_lines);
-                    if consumed > 0 {
-                        self.identity.set_pos(self.identity.pos + consumed as u64);
-                        self.emitted_since_checkpoint = true;
-                        *lines_in_batch += emitted;
-                    }
+                    *lines_in_batch += self.emit_complete_lines(path_str, out, remaining_lines);
                     if self.pending.len() >= MAX_PENDING_LINE_BYTES {
                         self.ensure_fingerprint();
                         let line = self.active_encoding.decode(&self.pending);
@@ -343,10 +323,8 @@ impl WatchedFile {
                             checkpoint: Some((self.identity.fingerprint.clone(), next_pos)),
                             journal_cursor: None,
                         });
-                        self.emitted_since_checkpoint = true;
+                        self.checkpoint_pending = true;
                         *lines_in_batch += 1;
-                    }
-                    if self.pending.is_empty() && self.pending.capacity() > READ_CHUNK_SIZE * 2 {
                         self.pending.shrink_to(READ_CHUNK_SIZE);
                     }
                     // Yield after one bounded chunk once lines were emitted (never mark EOF early).
@@ -361,7 +339,7 @@ impl WatchedFile {
                     log_msg(
                         LogLevel::Warning,
                         "fail2ban.filter",
-                        &format!("Read failed on {:?}: {err}", self.config.path),
+                        &format!("Read failed on {:?}: {err}", self.identity.path),
                     );
                     return false;
                 }
@@ -374,7 +352,7 @@ impl WatchedFile {
         path_str: &str,
         out: &mut Vec<LogEvent>,
         max_lines: usize,
-    ) -> (usize, usize) {
+    ) -> usize {
         let mut start = 0usize;
         let mut emitted = 0usize;
         let mut checked_fp = false;
@@ -403,8 +381,13 @@ impl WatchedFile {
         }
         if start > 0 {
             self.pending.drain(..start);
+            self.identity.set_pos(self.identity.pos + start as u64);
+            self.checkpoint_pending = true;
+            if self.pending.is_empty() && self.pending.capacity() > READ_CHUNK_SIZE * 2 {
+                self.pending.shrink_to(READ_CHUNK_SIZE);
+            }
         }
-        (start, emitted)
+        emitted
     }
 
     fn flush_pending_on_reset(&mut self, out: &mut Vec<LogEvent>) {
@@ -414,7 +397,7 @@ impl WatchedFile {
             out.push(LogEvent::Line {
                 line,
                 preset_date: None,
-                log_path: Some(self.config.path.to_string_lossy().into_owned()),
+                log_path: Some(self.identity.path.to_string_lossy().into_owned()),
                 in_operation: self.in_operation,
                 checkpoint: None,
                 journal_cursor: None,
@@ -425,7 +408,7 @@ impl WatchedFile {
 
     pub(crate) fn checkpoint_event(&self) -> LogEvent {
         LogEvent::Checkpoint {
-            path: self.config.path.to_string_lossy().into_owned(),
+            path: self.identity.path.to_string_lossy().into_owned(),
             fingerprint: self.identity.fingerprint.clone(),
             offset: self.identity.pos,
         }
@@ -612,19 +595,12 @@ fn read_probe_line(file: &mut File, encoding: LogEncoding) -> io::Result<Option<
 pub(crate) async fn send_events(
     tx: &mpsc::Sender<LogEvent>,
     shutdown: &mut watch::Receiver<bool>,
-    events: Vec<LogEvent>,
+    events: impl IntoIterator<Item = LogEvent>,
 ) -> bool {
     for ev in events {
-        if *shutdown.borrow() {
-            return false;
-        }
         tokio::select! {
             biased;
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    return false;
-                }
-            }
+            _ = shutdown.wait_for(|stop| *stop) => return false,
             send_res = tx.send(ev) => {
                 if send_res.is_err() {
                     return false;
@@ -649,6 +625,20 @@ mod tests {
             "f2b_backend_{tag}_{}_{nanos}.log",
             std::process::id()
         ))
+    }
+
+    #[tokio::test]
+    async fn unchanged_shutdown_signal_keeps_the_pending_event() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, mut shutdown) = watch::channel(false);
+        let event = LogEvent::Checkpoint {
+            path: "auth.log".into(),
+            fingerprint: "first".into(),
+            offset: 7,
+        };
+        stop.send(false).unwrap();
+        assert!(send_events(&tx, &mut shutdown, [event.clone()]).await);
+        assert_eq!(rx.try_recv().unwrap(), event);
     }
 
     #[test]
@@ -745,7 +735,7 @@ mod tests {
             fs::write(&path, &encoded).unwrap();
 
             let mut wf = WatchedFile::open(
-                FileLogConfig {
+                &FileLogConfig {
                     path: path.clone(),
                     tail: false,
                     resume_fingerprint: None,
@@ -753,7 +743,7 @@ mod tests {
                     auto_seek: None,
                 },
                 enc,
-                None,
+                false,
             )
             .unwrap();
             let mut evs = Vec::new();
@@ -790,7 +780,7 @@ mod tests {
         fs::write(&path, &content).unwrap();
 
         let mut wf = WatchedFile::open(
-            FileLogConfig {
+            &FileLogConfig {
                 path: path.clone(),
                 tail: false,
                 resume_fingerprint: None,
@@ -798,7 +788,7 @@ mod tests {
                 auto_seek: None,
             },
             LogEncoding::Utf8,
-            None,
+            false,
         )
         .unwrap();
 

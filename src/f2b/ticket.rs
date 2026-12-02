@@ -262,10 +262,7 @@ impl Ticket {
             match k.as_str() {
                 "matches" => {
                     if let serde_json::Value::Array(arr) = v {
-                        self.matches = arr
-                            .into_iter()
-                            .filter_map(|x| x.as_str().map(str::to_owned))
-                            .collect();
+                        self.matches = extract_match_lines(&arr);
                     }
                 }
                 "failures" => {
@@ -303,6 +300,22 @@ impl Ticket {
             }
         }
     }
+}
+
+pub(crate) fn extract_match_lines(arr: &[serde_json::Value]) -> Vec<String> {
+    arr.iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(parts) => {
+                let mut joined = String::new();
+                for part in parts {
+                    joined.push_str(part.as_str()?);
+                }
+                Some(joined)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Snapshot of dynamic runtime context supplied when executing an action (`Actions.ActionInfo`).

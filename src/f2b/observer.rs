@@ -951,16 +951,10 @@ fn eval_ast(expr: &Expr, env: &EvalEnv) -> Result<Val> {
         Expr::Var(name) => match name.as_str() {
             "ban.Time" => Ok(Val::Int(env.ban_time)),
             "ban.Count" => Ok(Val::Int(env.ban_count)),
-            "banFactor" => Ok(
-                if env.ban_factor.fract() == 0.0
-                    && env.ban_factor >= (i64::MIN as f64)
-                    && env.ban_factor <= (i64::MAX as f64)
-                {
-                    Val::Int(env.ban_factor as i64)
-                } else {
-                    Val::Float(env.ban_factor)
-                },
-            ),
+            "banFactor" if env.ban_factor.fract() == 0.0 => {
+                Ok(float_to_int_or_float(env.ban_factor))
+            }
+            "banFactor" => Ok(Val::Float(env.ban_factor)),
             "math.pi" => Ok(Val::Float(std::f64::consts::PI)),
             "math.e" => Ok(Val::Float(std::f64::consts::E)),
             "True" => Ok(Val::Bool(true)),
@@ -1273,8 +1267,11 @@ fn eval_binary(op: BinOp, l: Val, r: Val) -> Result<Val> {
             if b < 0 {
                 return Err(Error::config("negative shift count in formula"));
             }
-            if b < 63
-                && let Some(res) = a.checked_shl(b as u32)
+            if a == 0 {
+                return Ok(Val::Int(0));
+            }
+            if b < 64
+                && let Ok(res) = i64::try_from(i128::from(a) << b)
             {
                 return Ok(Val::Int(res));
             }
@@ -1436,6 +1433,11 @@ mod tests {
         assert_eq!(eval_formula("-7 // 2", 1, 0, 1.0).unwrap(), -4.0);
         assert_eq!(eval_formula("-7 % 3", 1, 0, 1.0).unwrap(), 2.0);
         assert_eq!(eval_formula("16 >> 2", 1, 0, 1.0).unwrap(), 4.0);
+        assert_eq!(
+            eval_formula("4 << 62", 1, 0, 1.0).unwrap(),
+            2.0_f64.powi(64)
+        );
+        assert_eq!(eval_formula("0 << 1024", 1, 0, 1.0).unwrap(), 0.0);
         assert_eq!(
             eval_formula(
                 "0 if ban.Count == 0 else math.ceil(math.sqrt(math.pow(ban.Count, 2))) + math.floor(math.log(math.exp(2)))",

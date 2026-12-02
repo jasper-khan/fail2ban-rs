@@ -22,7 +22,6 @@ pub struct FilterPoll {
     selections: Selections,
     watched: BTreeMap<PathBuf, WatchedFile>,
     pending_configs: BTreeMap<PathBuf, FileLogConfig>,
-    late_paths: BTreeSet<PathBuf>,
     dirty_queue: VecDeque<PathBuf>,
     dirty_set: BTreeSet<PathBuf>,
     encoding: LogEncoding,
@@ -52,7 +51,6 @@ impl FilterPoll {
             selections,
             watched: BTreeMap::new(),
             pending_configs,
-            late_paths: BTreeSet::new(),
             dirty_queue: VecDeque::new(),
             dirty_set: BTreeSet::new(),
             encoding,
@@ -67,18 +65,9 @@ impl FilterPoll {
         }
     }
 
-    fn pop_dirty(&mut self) -> Option<PathBuf> {
-        let path = self.dirty_queue.pop_front()?;
-        self.dirty_set.remove(&path);
-        Some(path)
-    }
-
     /// Dynamically add a file path to monitor.
     pub fn add_file(&mut self, cfg: FileLogConfig) -> bool {
         if self.selections.add_path(&cfg.path) {
-            if self.startup_done {
-                self.late_paths.insert(cfg.path.clone());
-            }
             self.pending_configs.insert(cfg.path.clone(), cfg);
             true
         } else {
@@ -91,7 +80,6 @@ impl FilterPoll {
         let removed_sel = self.selections.remove_path(path);
         let removed_watch = self.watched.remove(path).is_some();
         let removed_pend = self.pending_configs.remove(path).is_some();
-        self.late_paths.remove(path);
         if self.dirty_set.remove(path) {
             self.dirty_queue.retain(|p| p != path);
         }
@@ -111,14 +99,10 @@ impl FilterPoll {
                 PollOutcome::Changed { path, .. } => {
                     if self.watched.contains_key(&path) {
                         self.enqueue_dirty(path);
-                    } else if let Some(cfg) = self.pending_configs.remove(&path) {
-                        let tail_override = if self.late_paths.remove(&path) {
-                            Some(false)
-                        } else {
-                            None
-                        };
-                        match WatchedFile::open(cfg.clone(), self.encoding, tail_override) {
+                    } else if let Some(cfg) = self.pending_configs.get(&path) {
+                        match WatchedFile::open(cfg, self.encoding, self.startup_done) {
                             Ok(wf) => {
+                                self.pending_configs.remove(&path);
                                 self.watched.insert(path.clone(), wf);
                                 self.enqueue_dirty(path);
                             }
@@ -128,18 +112,12 @@ impl FilterPoll {
                                     "fail2ban.filter",
                                     &format!("Unable to open {:?}: {err}", cfg.path),
                                 );
-                                self.pending_configs.insert(path, cfg);
                             }
                         }
                     }
                 }
                 PollOutcome::Evicted { path } => {
-                    self.watched.remove(&path);
-                    self.pending_configs.remove(&path);
-                    self.late_paths.remove(&path);
-                    if self.dirty_set.remove(&path) {
-                        self.dirty_queue.retain(|p| p != &path);
-                    }
+                    self.remove_file(&path);
                     log_msg(
                         LogLevel::Warning,
                         "fail2ban.filter",
@@ -156,19 +134,21 @@ impl FilterPoll {
             }
         }
 
-        if !self.startup_done {
-            for path in self.pending_configs.keys() {
-                self.late_paths.insert(path.clone());
-            }
-            self.startup_done = true;
-        }
+        self.startup_done = true;
     }
 
-    fn collect_path_batch(&mut self, path: &Path, out: &mut Vec<LogEvent>) -> bool {
-        if let Some(wf) = self.watched.get_mut(path) {
-            return wf.collect_events_batch(out);
+    /// Returns true when a path was processed, even if it only buffered a partial line.
+    fn collect_next_batch(&mut self, out: &mut Vec<LogEvent>) -> bool {
+        let Some(path) = self.dirty_queue.pop_front() else {
+            return false;
+        };
+        self.dirty_set.remove(&path);
+        if let Some(wf) = self.watched.get_mut(&path)
+            && wf.collect_events_batch(out)
+        {
+            self.enqueue_dirty(path);
         }
-        false
+        true
     }
 
     /// Execute one synchronous poll cycle across all monitored files and return
@@ -176,14 +156,7 @@ impl FilterPoll {
     pub fn poll_once(&mut self) -> Vec<LogEvent> {
         self.discover_changed_paths();
         let mut events = Vec::new();
-        while let Some(path) = self.pop_dirty() {
-            let mut batch = Vec::new();
-            let has_more = self.collect_path_batch(&path, &mut batch);
-            if has_more {
-                self.enqueue_dirty(path);
-            }
-            events.extend(batch);
-        }
+        while self.collect_next_batch(&mut events) {}
         events
     }
 
@@ -206,13 +179,9 @@ impl FilterPoll {
                 self.discover_changed_paths();
                 next_poll = now + self.poll_interval;
             }
-            if let Some(path) = self.pop_dirty() {
-                let mut batch = Vec::new();
-                let has_more = self.collect_path_batch(&path, &mut batch);
-                if has_more {
-                    self.enqueue_dirty(path);
-                }
-                if !batch.is_empty() && !send_events(&tx, &mut shutdown, batch).await {
+            let mut batch = Vec::new();
+            if self.collect_next_batch(&mut batch) {
+                if !send_events(&tx, &mut shutdown, batch).await {
                     return Ok(());
                 }
                 continue;
@@ -403,6 +372,34 @@ mod tests {
 
         let _ = fs::remove_file(&existing);
         let _ = fs::remove_file(&missing);
+    }
+
+    #[test]
+    fn late_tail_file_keeps_first_line_after_open_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        let mut poller = FilterPoll::new(
+            vec![FileLogConfig {
+                path: path.clone(),
+                tail: true,
+                resume_fingerprint: None,
+                resume_offset: 0,
+                auto_seek: None,
+            }],
+            LogEncoding::Utf8,
+        );
+        assert!(poller.poll_once().is_empty());
+
+        // A socket can be statted but cannot be opened as a log, even when running as root.
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(poller.poll_once().is_empty());
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"first\n").unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert!(matches!(
+            poller.poll_once().as_slice(),
+            [LogEvent::Line { line, .. }, LogEvent::Checkpoint { offset: 6, .. }] if line == "first"
+        ));
     }
 
     #[tokio::test]

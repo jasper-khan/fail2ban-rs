@@ -35,13 +35,17 @@ pub fn str2seconds(raw: &str) -> Result<f64> {
     Ok(val)
 }
 
-/// Parse a Fail2Ban 1.1.1 time expression as integer seconds (matching upstream `int(...)` / truncation).
+/// Parse a duration rounded to the nearest whole second.
 pub fn str2seconds_i64(raw: &str) -> Result<i64> {
+    whole_seconds(raw, f64::round)
+}
+
+pub(crate) fn whole_seconds(raw: &str, to_integer: fn(f64) -> f64) -> Result<i64> {
     let v = str2seconds(raw)?;
     if !v.is_finite() || v < (i64::MIN as f64) || v > (i64::MAX as f64) {
         return Err(Error::config(format!("duration out of range: {raw:?}")));
     }
-    Ok(v.round() as i64)
+    Ok(to_integer(v) as i64)
 }
 
 /// Format seconds using Fail2Ban 1.1.1 `MyTime.seconds2str` rules.

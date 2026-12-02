@@ -99,7 +99,7 @@ struct DecodedInotifyEvent {
 pub struct FilterPyinotify {
     configs: BTreeMap<PathBuf, FileLogConfig>,
     watched: BTreeMap<PathBuf, WatchedFile>,
-    pending: BTreeMap<PathBuf, FileLogConfig>,
+    pending: BTreeSet<PathBuf>,
     encoding: LogEncoding,
     pending_retry: Duration,
     /// `file_wd -> path` and `path -> file_wd`
@@ -133,7 +133,7 @@ impl FilterPyinotify {
         Self {
             configs: cfg_map,
             watched: BTreeMap::new(),
-            pending: BTreeMap::new(),
+            pending: BTreeSet::new(),
             encoding,
             pending_retry,
             file_wds: BTreeMap::new(),
@@ -175,10 +175,13 @@ impl FilterPyinotify {
         let async_fd = AsyncFd::new(inotify_fd)
             .map_err(|err| Error::io("AsyncFd registration failed", err))?;
 
-        let initial_configs: Vec<FileLogConfig> = self.configs.values().cloned().collect();
-        for cfg in initial_configs {
-            self.register_dir_watch(async_fd.get_ref(), &cfg.path);
-            self.try_open_file(async_fd.get_ref(), cfg, None);
+        let fd = async_fd.get_ref();
+        let paths: Vec<_> = self.configs.keys().cloned().collect();
+        for path in paths {
+            self.register_dir_watch(fd, &path);
+            if self.try_open_file(fd, &path, false).is_some() {
+                self.enqueue_dirty(path, false);
+            }
         }
 
         let mut buf = vec![0u8; READ_BUF_BYTES];
@@ -202,7 +205,7 @@ impl FilterPyinotify {
 
             if !self.dirty_queue.is_empty() {
                 if pending_armed && tokio::time::Instant::now() >= pending_sleep.deadline() {
-                    self.retry_pending(async_fd.get_ref());
+                    self.retry_pending(fd);
                     pending_armed = !self.pending.is_empty();
                     if pending_armed {
                         pending_sleep
@@ -226,12 +229,7 @@ impl FilterPyinotify {
                 }
                 if let Some((path, refresh_watch)) = self.pop_dirty() {
                     let mut batch = Vec::new();
-                    let has_more = self.collect_path_batch(
-                        async_fd.get_ref(),
-                        &path,
-                        refresh_watch,
-                        &mut batch,
-                    );
+                    let has_more = self.collect_path_batch(fd, &path, refresh_watch, &mut batch);
                     if has_more {
                         self.enqueue_dirty(path, refresh_watch);
                     }
@@ -249,7 +247,7 @@ impl FilterPyinotify {
                     }
                 }
                 () = &mut pending_sleep, if pending_armed => {
-                    self.retry_pending(async_fd.get_ref());
+                    self.retry_pending(fd);
                     pending_armed = !self.pending.is_empty();
                     if pending_armed {
                         pending_sleep
@@ -339,24 +337,22 @@ impl FilterPyinotify {
     fn refresh_file_watch(&mut self, fd: &InotifyFd, path: &Path) {
         if self.register_file_watch(fd, path) && self.dir_to_wd.contains_key(watch_parent(path)) {
             self.pending.remove(path);
-        } else if let Some(cfg) = self.configs.get(path) {
-            self.pending.insert(path.to_owned(), cfg.clone());
+        } else {
+            self.pending.insert(path.to_owned());
         }
     }
 
     fn try_open_file(
         &mut self,
         fd: &InotifyFd,
-        cfg: FileLogConfig,
-        tail_override: Option<bool>,
-    ) -> bool {
-        let path = cfg.path.clone();
-        match WatchedFile::open(cfg.clone(), self.encoding, tail_override) {
+        path: &Path,
+        after_startup: bool,
+    ) -> Option<&mut WatchedFile> {
+        let cfg = self.configs.get(path)?;
+        match WatchedFile::open(cfg, self.encoding, after_startup) {
             Ok(wf) => {
-                self.watched.insert(path.clone(), wf);
-                self.refresh_file_watch(fd, &path);
-                self.enqueue_dirty(path, false);
-                true
+                self.refresh_file_watch(fd, path);
+                Some(self.watched.entry(path.to_owned()).or_insert(wf))
             }
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
@@ -366,20 +362,19 @@ impl FilterPyinotify {
                         &format!("Unable to open {:?} for inotify: {err}", path),
                     );
                 }
-                self.pending.insert(path, cfg);
-                false
+                self.pending.insert(path.to_owned());
+                None
             }
         }
     }
 
     fn retry_pending(&mut self, fd: &InotifyFd) {
-        let pending_list: Vec<FileLogConfig> = self.pending.values().cloned().collect();
-        for cfg in pending_list {
-            self.register_dir_watch(fd, &cfg.path);
-            if self.watched.contains_key(&cfg.path) {
-                self.enqueue_dirty(cfg.path, true);
-            } else {
-                self.try_open_file(fd, cfg, Some(false));
+        let paths: Vec<_> = self.pending.iter().cloned().collect();
+        for path in paths {
+            self.register_dir_watch(fd, &path);
+            let refresh = self.watched.contains_key(&path);
+            if refresh || self.try_open_file(fd, &path, true).is_some() {
+                self.enqueue_dirty(path, refresh);
             }
         }
     }
@@ -416,11 +411,7 @@ impl FilterPyinotify {
                     fd.remove_watch(ev.wd);
                 }
                 if let Some(paths) = self.dir_children.get(&dir) {
-                    for path in paths {
-                        if let Some(cfg) = self.configs.get(path) {
-                            self.pending.insert(path.clone(), cfg.clone());
-                        }
-                    }
+                    self.pending.extend(paths.iter().cloned());
                 }
                 continue;
             }
@@ -471,18 +462,10 @@ impl FilterPyinotify {
             }
             return has_more;
         }
-        if let Some(cfg) = self.pending.get(path).cloned() {
-            // File just created after startup -> open from offset 0, then drain first bounded batch.
-            if self.try_open_file(fd, cfg, Some(false)) {
-                // `try_open_file` queued `path`; pop it immediately and drain its first batch.
-                let _ = self.dirty_flags.remove(path);
-                self.dirty_queue.retain(|p| p != path);
-                if let Some(wf) = self.watched.get_mut(path) {
-                    return wf.collect_events_batch(out);
-                }
-            }
-        }
-        false
+        self.pending.contains(path)
+            && self
+                .try_open_file(fd, path, true)
+                .is_some_and(|wf| wf.collect_events_batch(out))
     }
 }
 

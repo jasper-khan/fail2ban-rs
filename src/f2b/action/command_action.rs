@@ -179,12 +179,9 @@ impl CommandAction {
             "bantime" => return Ok(()),
             "timeout" => {
                 let secs = str2seconds(value)?;
-                if !secs.is_finite() || secs < 0.0 {
-                    return Err(Error::config(format!(
-                        "invalid action timeout value {value:?}"
-                    )));
-                }
-                self.timeout = Duration::from_secs_f64(secs);
+                self.timeout = Duration::try_from_secs_f64(secs).map_err(|_| {
+                    Error::config(format!("invalid action timeout value {value:?}"))
+                })?;
                 let formatted = if secs.fract() == 0.0 && secs < (u64::MAX as f64) {
                     format!("{}", secs as u64)
                 } else {
@@ -806,6 +803,7 @@ mod tests {
         assert!(!act.prolongable());
 
         act.set_property("timeout", "2m 5s").unwrap();
+        assert!(act.set_property("timeout", "1e30").is_err());
         assert_eq!(act.timeout(), Duration::from_secs(125));
         assert_eq!(act.get_property("timeout").as_deref(), Some("125"));
 

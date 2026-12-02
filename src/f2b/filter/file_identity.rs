@@ -51,37 +51,12 @@ impl FileIdentityState {
         let fingerprint = file_first_line_sha1(&mut file, size)?;
 
         let pos = match resume_fingerprint {
-            Some(saved_fp) if !saved_fp.is_empty() => {
-                if !fingerprint.is_empty() && fingerprint == saved_fp {
-                    if size >= resume_offset {
-                        resume_offset
-                    } else {
-                        // Truncated while offline.
-                        0
-                    }
-                } else if fingerprint.is_empty() && size == 0 {
-                    0
-                } else {
-                    // Rotated while offline: read new file from start.
-                    0
-                }
+            // An empty saved fingerprint means no complete first line was available yet.
+            Some(saved) if resume_offset <= size && (saved.is_empty() || saved == fingerprint) => {
+                resume_offset
             }
-            Some(_) => {
-                // Previously tracked in this session while empty or before a complete first line:
-                // resume at the saved offset (0 for an initially empty file) instead of skipping to EOF.
-                if size >= resume_offset {
-                    resume_offset
-                } else {
-                    0
-                }
-            }
-            None => {
-                if tail {
-                    size
-                } else {
-                    0
-                }
-            }
+            None if tail => size,
+            _ => 0,
         };
 
         file.seek(SeekFrom::Start(pos))?;

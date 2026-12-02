@@ -6,7 +6,6 @@
 //! with shell-injection escaping (`escape_tag`) on untrusted log inputs.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
@@ -131,84 +130,7 @@ pub fn escape_tag(value: &str) -> String {
 /// with `/proc/sys/kernel/hostname` and `/etc/hostname` fallbacks.
 pub fn system_hostnames() -> &'static (String, String) {
     static HOSTNAMES: OnceLock<(String, String)> = OnceLock::new();
-    HOSTNAMES.get_or_init(|| {
-        let sh = query_short_hostname();
-        let fq = query_fqdn(&sh);
-        (fq, sh)
-    })
-}
-
-#[allow(unsafe_code)]
-fn query_short_hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is a valid mutable byte array of length `buf.len()`, and
-    // `gethostname` writes at most `buf.len()` bytes.
-    let rc =
-        unsafe { nix::libc::gethostname(buf.as_mut_ptr().cast::<nix::libc::c_char>(), buf.len()) };
-    if rc == 0 {
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let name = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            let trimmed = contents.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    "localhost".to_owned()
-}
-
-#[allow(unsafe_code)]
-fn query_fqdn(short: &str) -> String {
-    let Ok(c_name) = CString::new(short) else {
-        return short.to_owned();
-    };
-    // SAFETY: All-zero `libc::addrinfo` is valid for `getaddrinfo` hints.
-    let mut hints: nix::libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_socktype = nix::libc::SOCK_DGRAM;
-    hints.ai_flags = nix::libc::AI_CANONNAME;
-    let mut res: *mut nix::libc::addrinfo = std::ptr::null_mut();
-    // SAFETY: `c_name` is a valid NUL-terminated C string, `hints` is initialized,
-    // and `res` receives an allocated linked list freed below via `freeaddrinfo`.
-    let rc = unsafe { nix::libc::getaddrinfo(c_name.as_ptr(), std::ptr::null(), &hints, &mut res) };
-    if rc == 0 && !res.is_null() {
-        let pref = format!("{short}.");
-        let mut first: Option<String> = None;
-        let mut chosen: Option<String> = None;
-        let mut cur = res;
-        while !cur.is_null() {
-            // SAFETY: `cur` is a non-null node in the linked list returned by `getaddrinfo`.
-            let info = unsafe { &*cur };
-            if !info.ai_canonname.is_null() {
-                // SAFETY: `ai_canonname` is a valid NUL-terminated string when non-null.
-                let cand = unsafe { CStr::from_ptr(info.ai_canonname) }
-                    .to_string_lossy()
-                    .trim()
-                    .to_owned();
-                if !cand.is_empty() {
-                    if cand.starts_with(&pref) {
-                        chosen = Some(cand);
-                        break;
-                    }
-                    if first.is_none() {
-                        first = Some(cand);
-                    }
-                }
-            }
-            cur = info.ai_next;
-        }
-        // SAFETY: `res` came from a successful `getaddrinfo` call and is freed once.
-        unsafe { nix::libc::freeaddrinfo(res) };
-        if let Some(fq) = chosen.or(first) {
-            return fq;
-        }
-    }
-    short.to_owned()
+    HOSTNAMES.get_or_init(crate::filter::ipdns::system_hostnames)
 }
 
 /// Default reverse DNS lookup using the shared TTL-cached resolver.
